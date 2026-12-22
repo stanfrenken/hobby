@@ -737,6 +737,25 @@ function recordTargetHistory(exercise, details) {
   }]);
 }
 
+function buildTmPlanRecord(exercise, target, trainingMaxes, source) {
+  return {
+    name: exercise.name,
+    exerciseId: exercise.id,
+    mode: 'percentage',
+    routine: exercise.routineLink?.optionName || '',
+    note: target.note || '',
+    roundingIncrement: target.roundingIncrement,
+    trainingMaxes,
+    source,
+    sets: target.plannedSets.filter(set => hasInputValue(set.percentage)).map(set => {
+      const calculate = tm => calculateRoutinePercentageWeight(tm, set.percentage, target.roundingIncrement);
+      return trainingMaxes.split
+        ? { ...set, reps: '', weight: '', leftReps: set.reps, rightReps: set.reps, leftWeight: calculate(trainingMaxes.left), rightWeight: calculate(trainingMaxes.right) }
+        : { ...set, weight: calculate(trainingMaxes.single) };
+    })
+  };
+}
+
 function normalizeAllData(data) {
   if (!data || typeof data !== 'object') return {};
   const normalized = {};
@@ -2600,6 +2619,11 @@ function addRoutineExercisesToCurrentDay() {
       && currentLink?.optionId === option.id
       && currentLink?.routineExerciseId === item.id;
     setExerciseRoutineContext(existingExercise, dayKey, option, item);
+    if (isRoutineTmTarget(existingExercise.routineTargetSnapshot)
+      && !state.targetHistory.some(record => record.exerciseId === existingExercise.id && record.mode === 'percentage')) {
+      recordTargetHistory(existingExercise, buildTmPlanRecord(existingExercise, existingExercise.routineTargetSnapshot,
+        getExerciseTrainingMaxProfile(item.name, catalog), 'Planning bij koppelen vaste dag'));
+    }
     refreshedExisting += 1;
     if (!alreadyLinked) linkedExisting += 1;
   });
@@ -2644,6 +2668,9 @@ function addRoutineExercisesToCurrentDay() {
     };
     const profile = getAutoExerciseProfile(item.name, catalog);
     if (!plannedSets.length) applyExerciseTargetIfNeeded(exercise, profile?.nextTarget);
+    if (isRoutineTmTarget(exercise.routineTargetSnapshot)) {
+      recordTargetHistory(exercise, buildTmPlanRecord(exercise, exercise.routineTargetSnapshot, tmProfile, 'Planning bij toevoegen vaste dag'));
+    }
     state.exercises.push(exercise);
   });
 
@@ -7280,6 +7307,19 @@ function buildTargetHistoryExportRows(entries) {
   const profiles = loadCustomExerciseLibrary();
   entries.forEach(({ date, day }) => {
     const records = mergeTargetHistory(day.targetHistory);
+    (day.exercises || []).forEach(exercise => {
+      if (records.some(record => record.mode === 'percentage' &&
+        (record.exerciseId ? record.exerciseId === exercise.id : normalizeExerciseName(record.name) === normalizeExerciseName(exercise.name)))) return;
+      const snapshot = normalizeRoutineTargetSnapshot(exercise.routineTargetSnapshot);
+      if (!isRoutineTmTarget(snapshot)) return;
+      const profile = profiles.find(item => normalizeExerciseName(item.name) === normalizeExerciseName(exercise.name));
+      const tm = { split: !!profile?.splitTrainingMax || !!exercise.splitWeightMode,
+        single: profile?.trainingMax ?? '', left: profile?.leftTrainingMax ?? '', right: profile?.rightTrainingMax ?? '' };
+      records.push({
+        ...buildTmPlanRecord(exercise, snapshot, tm, 'Bewaarde routineplanning; gewichten berekend met huidige TM (historische TM onbekend)'),
+        id: '', savedAt: 0
+      });
+    });
     // Older explicitly dated targets can be exported, but are not a complete history.
     profiles.forEach(profile => {
       const target = profile.nextTarget;
@@ -7300,7 +7340,7 @@ function buildTargetHistoryExportRows(entries) {
         parseMaybeNumber(set.rightReps ?? ''), parseMaybeNumber(set.rightWeight ?? ''),
         tm.split ? '' : parseMaybeNumber(tm.single ?? ''), tm.split ? parseMaybeNumber(tm.left ?? '') : '',
         tm.split ? parseMaybeNumber(tm.right ?? '') : '', parseMaybeNumber(set.percentage ?? ''),
-        record.roundingIncrement ?? '', record.note || '', record.legacy ? 'Bestaand gedateerd target (geen volledige historie)' : 'Historisch opgeslagen target'
+        record.roundingIncrement ?? '', record.note || '', record.source || (record.legacy ? 'Bestaand gedateerd target (geen volledige historie)' : 'Historisch opgeslagen target')
       ]));
     });
   });
