@@ -193,6 +193,7 @@ const state = {
     mealEntries: []
   },
   updatedAt: 0,
+  targetHistory: [],
   exercises: []
 };
 const sessionProtectedDates = new Set();
@@ -712,6 +713,30 @@ function updateRoutineApplyButton(options = {}) {
     : `Voeg vaste oefeningen van ${label} toe`;
 }
 
+function mergeTargetHistory(...lists) {
+  const records = new Map();
+  lists.forEach(list => {
+    if (!Array.isArray(list)) return;
+    list.forEach(record => {
+      if (record && typeof record === 'object' && record.id && Array.isArray(record.sets)) {
+        records.set(record.id, record);
+      }
+    });
+  });
+  return Array.from(records.values()).sort((a, b) => Number(a.savedAt) - Number(b.savedAt));
+}
+
+function recordTargetHistory(exercise, details) {
+  state.targetHistory = mergeTargetHistory(state.targetHistory, [{
+    id: uid(),
+    exerciseId: exercise.id,
+    name: exercise.name,
+    sessionName: state.sessionName,
+    savedAt: Date.now(),
+    ...JSON.parse(JSON.stringify(details))
+  }]);
+}
+
 function normalizeAllData(data) {
   if (!data || typeof data !== 'object') return {};
   const normalized = {};
@@ -758,6 +783,7 @@ function normalizeAllData(data) {
         dayRating: normalizeRatingValue(day?.dayRating ?? day?.rating),
         nutrition: normalizeNutritionData(day?.nutrition || day),
         updatedAt: Number(day.updatedAt) || 0,
+        targetHistory: [],
         exercises: []
       };
     }
@@ -777,6 +803,7 @@ function normalizeAllData(data) {
       normalized[date].dayRating = normalizeRatingValue(day.dayRating);
     }
     normalized[date].nutrition = mergeNutritionData(normalized[date].nutrition, day?.nutrition || day);
+    normalized[date].targetHistory = mergeTargetHistory(normalized[date].targetHistory, day.targetHistory);
     if ((Number(day.updatedAt) || 0) > (Number(normalized[date].updatedAt) || 0)) {
       normalized[date].updatedAt = Number(day.updatedAt) || 0;
     }
@@ -795,6 +822,7 @@ function cloneState() {
     dayRating: state.dayRating,
     nutrition: state.nutrition,
     updatedAt: state.updatedAt || 0,
+    targetHistory: state.targetHistory,
     exercises: state.exercises
   }));
 }
@@ -810,6 +838,7 @@ function loadDay(date) {
   state.dayRating = normalizeRatingValue(day?.dayRating ?? day?.rating);
   state.nutrition = normalizeNutritionData(day?.nutrition || day);
   state.updatedAt = Number(day?.updatedAt) || 0;
+  state.targetHistory = mergeTargetHistory(day?.targetHistory);
   state.exercises = (day?.exercises || []).map(ex => ({
       id: ex.id || uid(),
       name: ex.name || '',
@@ -895,6 +924,7 @@ function createEmptyDay() {
     dayRating: '',
     nutrition: createEmptyNutrition(),
     updatedAt: 0,
+    targetHistory: [],
     exercises: []
   };
 }
@@ -913,6 +943,7 @@ function mergeDayData(sourceDay, targetDay) {
       ? normalizeRatingValue(target.dayRating)
       : normalizeRatingValue(source.dayRating),
     nutrition: mergeNutritionData(target.nutrition, source.nutrition),
+    targetHistory: mergeTargetHistory(target.targetHistory, source.targetHistory),
     updatedAt: Date.now(),
     exercises: [
       ...(target.exercises || []),
@@ -1302,6 +1333,13 @@ function saveExerciseNextTarget(exercise, card) {
   });
 
   const routineCount = countRoutineOccurrences(name);
+  if (saved) {
+    recordTargetHistory(exercise, {
+      mode: 'fixed', note: target.note,
+      sets: buildSetsFromExerciseTarget(target)
+    });
+    persist();
+  }
   return saved
     ? { ok: true, message: hasInputValue(trainingMax) ? `Target opgeslagen. TM ${formatNumber(trainingMax)} kg werkt door in ${routineCount} vaste schema${routineCount === 1 ? '' : "'s"}.` : `Target voor ${name} opgeslagen en beschikbaar op iedere trainingsdag.` }
     : { ok: false, message: 'Kon je target niet opslaan.' };
@@ -1347,6 +1385,20 @@ function saveLinkedRoutineExerciseTarget(exercise, card, context) {
   item.targetNote = targetNote;
   item.plannedSets = routineTarget.plannedSets.map(normalizeRoutinePlannedSet);
   exercise.routineTargetSnapshot = normalizeRoutineTargetSnapshot(item);
+  recordTargetHistory(exercise, {
+    mode: routineTarget.weightMode,
+    routine: context.label,
+    note: targetNote,
+    roundingIncrement: routineTarget.roundingIncrement,
+    trainingMaxes,
+    sets: routineTarget.plannedSets.map(set => {
+      if (routineTarget.weightMode !== 'percentage') return set;
+      const calculate = tm => calculateRoutinePercentageWeight(tm, set.percentage, routineTarget.roundingIncrement);
+      return trainingMaxes.split
+        ? { ...set, reps: '', leftReps: set.reps, rightReps: set.reps, leftWeight: calculate(trainingMaxes.left), rightWeight: calculate(trainingMaxes.right), weightMode: 'split' }
+        : { ...set, weight: calculate(trainingMaxes.single) };
+    })
+  });
   if (context.target.weightMode === 'percentage') updateExerciseTrainingMax(exercise.name, trainingMaxes);
   persistRoutines(routines, { rerenderRoutine: false });
   persist();
@@ -2775,7 +2827,7 @@ function renderDayExerciseSummary() {
 
 function hasNutritionContent(day) {
   const nutrition = normalizeNutritionData(day?.nutrition || day);
-  return Object.values(nutrition).some(value => String(value ?? '').trim() !== '');
+  return Object.values(nutrition).some(value => Array.isArray(value) ? value.length > 0 : String(value ?? '').trim() !== '');
 }
 
 function hasMacroContent(nutrition) {
@@ -6889,6 +6941,7 @@ function downloadWorkbookXml(filename, sheets) {
 
 function hasDayExportContent(day) {
   if (!day || typeof day !== 'object') return false;
+  if (day.targetHistory?.length) return true;
   if (String(day.sessionName || '').trim()) return true;
   if (String(day.bodyweight ?? '').trim()) return true;
   if (String(day.startTime || '').trim() || String(day.endTime || '').trim()) return true;
@@ -7050,7 +7103,9 @@ function buildNutritionRowsForEntries(entries) {
     'Wektijd',
     'Slaapduur (uur)',
     'Slaapduur (min)',
-    'Macro-kcal'
+    'Macro-kcal',
+    'Vezels (g)', 'Zout (g)', 'Suikers (g)', 'Verzadigd vet (g)', 'Natrium (mg)',
+    'Calcium (mg)', 'IJzer (mg)', 'Kalium (mg)', 'Magnesium (mg)', 'Vitamine C (mg)'
   ]];
 
   entries.forEach(({ date, day }) => {
@@ -7071,7 +7126,9 @@ function buildNutritionRowsForEntries(entries) {
       nutrition.wakeTime || '',
       sleepMinutes ? sleepMinutes / 60 : '',
       sleepMinutes || '',
-      protein * 4 + fat * 9 + carbs * 4
+      protein * 4 + fat * 9 + carbs * 4,
+      calculated.fiber, calculated.salt, calculated.sugar, calculated.saturatedFat, calculated.sodium,
+      calculated.calcium, calculated.iron, calculated.potassium, calculated.magnesium, calculated.vitaminC
     ]);
   });
 
@@ -7094,7 +7151,7 @@ function getLogbookExportRangeEntries(range) {
   const all = getCurrentAllData();
   const selectedDate = state.date || todayISO();
   const sortedEntries = Object.entries(all)
-    .filter(([, day]) => hasDayExportContent(day))
+    .filter(([, day]) => hasDayExportContent(day) || hasNutritionContent(day))
     .sort(([a], [b]) => a.localeCompare(b));
 
   if (range === 'all') {
@@ -7102,7 +7159,7 @@ function getLogbookExportRangeEntries(range) {
   }
 
   if (range === 'day') {
-    return hasDayExportContent(all[selectedDate])
+    return all[selectedDate] && (hasDayExportContent(all[selectedDate]) || hasNutritionContent(all[selectedDate]))
       ? [{ date: selectedDate, day: all[selectedDate] }]
       : [];
   }
@@ -7216,6 +7273,71 @@ function getNutritionExportFilename(range, referenceDate, entries) {
   return `fitness-voeding-${safeDate}.xlsx`;
 }
 
+function buildTargetHistoryExportRows(entries) {
+  const rows = [['Datum', 'Sessie', 'Oefening', 'Opgeslagen op (UTC)', 'Target ID', 'Modus', 'Vast schema',
+    'Set', 'Reps', 'Gewicht (kg)', 'Reps links', 'Gewicht links (kg)', 'Reps rechts', 'Gewicht rechts (kg)',
+    'TM (kg)', 'TM links (kg)', 'TM rechts (kg)', '% TM', 'Afronding (kg)', 'Targetnotitie', 'Bron']];
+  const profiles = loadCustomExerciseLibrary();
+  entries.forEach(({ date, day }) => {
+    const records = mergeTargetHistory(day.targetHistory);
+    // Older explicitly dated targets can be exported, but are not a complete history.
+    profiles.forEach(profile => {
+      const target = profile.nextTarget;
+      if (target?.updatedDate !== date || !hasExerciseTarget(target)) return;
+      if (records.some(record => normalizeExerciseName(record.name) === normalizeExerciseName(profile.name))) return;
+      records.push({ id: '', name: profile.name, savedAt: target.updatedAt, mode: 'fixed',
+        note: target.note, sets: buildSetsFromExerciseTarget(target), legacy: true });
+    });
+    records.forEach(record => {
+      const stamp = Number(record.savedAt);
+      const tm = record.trainingMaxes || {};
+      record.sets.forEach((set, index) => rows.push([
+        date, record.sessionName || day.sessionName || '', record.name || '',
+        stamp > 0 && Number.isFinite(stamp) ? new Date(stamp).toISOString() : '', record.id,
+        record.mode === 'percentage' ? 'TM / percentage' : 'Vast gewicht', record.routine || '',
+        index + 1, parseMaybeNumber(set.reps ?? ''), parseMaybeNumber(set.weight ?? ''),
+        parseMaybeNumber(set.leftReps ?? ''), parseMaybeNumber(set.leftWeight ?? ''),
+        parseMaybeNumber(set.rightReps ?? ''), parseMaybeNumber(set.rightWeight ?? ''),
+        tm.split ? '' : parseMaybeNumber(tm.single ?? ''), tm.split ? parseMaybeNumber(tm.left ?? '') : '',
+        tm.split ? parseMaybeNumber(tm.right ?? '') : '', parseMaybeNumber(set.percentage ?? ''),
+        record.roundingIncrement ?? '', record.note || '', record.legacy ? 'Bestaand gedateerd target (geen volledige historie)' : 'Historisch opgeslagen target'
+      ]));
+    });
+  });
+  return rows;
+}
+
+function buildCombinedLogbookSheets(entries, range) {
+  const nutritionEntries = entries.filter(({ day }) => hasNutritionContent(day));
+  const trainingEntries = entries.filter(({ day }) => hasDayExportContent(day));
+  const all = Object.fromEntries(entries.map(({ date, day }) => [date, day]));
+  const training = buildDashboardWeekSummary(all, entries.map(entry => entry.date));
+  const macros = nutritionEntries.filter(({ day }) => hasMacroContent(day.nutrition));
+  const averages = key => averageDashboardValue(macros, ({ day }) => getNutritionTotals(day.nutrition)[key]);
+  const timed = training.sessions.filter(session => session.minutes > 0);
+  const summary = [['Onderdeel', 'Waarde'], ['Periode', range], ['Van', entries[0]?.date || ''],
+    ['Tot', entries[entries.length - 1]?.date || ''], ['Trainingen', training.totals.sessions],
+    ['Trainingsduur (min)', training.totals.minutes], ['Gem. trainingsduur (min)', timed.length ? averageDashboardValue(timed, row => row.minutes) : ''],
+    ['Totaal volume (kg)', training.totals.volume], ['Sets', training.totals.sets], ['Reps', training.totals.reps],
+    ['Voedingsdagen met macros', macros.length],
+    ...['calories', 'protein', 'fat', 'carbs'].map((key, index) => [['Gem. calorieen', 'Gem. eiwitten (g)', 'Gem. vetten (g)', 'Gem. koolhydraten (g)'][index], macros.length ? averages(key) : '']),
+    ['Targets', 'Volledige historie vanaf deze update; oudere expliciet gedateerde targets indien beschikbaar.']];
+  return [
+    { name: 'Samenvatting', rows: summary },
+    { name: 'Trainingen', rows: buildLogbookSummaryRowsForEntries(trainingEntries) },
+    { name: 'Oefeningen', rows: buildLogbookSetRowsForEntries(entries) },
+    { name: 'Targets', rows: buildTargetHistoryExportRows(entries) },
+    { name: 'Voeding', rows: buildNutritionRowsForEntries(nutritionEntries) },
+    { name: 'Maaltijden', rows: buildNutritionMealRowsForEntries(nutritionEntries) },
+    { name: 'Lichaamsgewicht', rows: [['Datum', 'Gewicht (kg)'], ...entries.filter(({ day }) => hasInputValue(day.bodyweight)).map(({ date, day }) => [date, parseMaybeNumber(day.bodyweight)])] },
+    { name: 'Activiteit en herstel', rows: [['Datum', 'Stappen', 'Bedtijd', 'Wektijd', 'Slaapduur (min)', 'Slaapduur (uur)'], ...nutritionEntries.map(({ date, day }) => {
+      const n = normalizeNutritionData(day.nutrition);
+      const minutes = computeSleepDurationMinutes(n.bedTime, n.wakeTime);
+      return [date, parseMaybeNumber(n.steps), n.bedTime, n.wakeTime, minutes || '', minutes ? minutes / 60 : ''];
+    })] }
+  ];
+}
+
 function exportCurrentDayExcel() {
   const range = exportLogRangeSelect?.value || 'day';
   const entries = getLogbookExportRangeEntries(range);
@@ -7224,13 +7346,7 @@ function exportCurrentDayExcel() {
     return;
   }
 
-  const summaryRows = buildLogbookSummaryRowsForEntries(entries);
-  const setRows = buildLogbookSetRowsForEntries(entries);
-
-  downloadWorkbookXml(getLogbookExportFilename(range, state.date || todayISO(), entries), [
-    { name: 'Samenvatting', rows: summaryRows },
-    { name: 'Sets', rows: setRows }
-  ]);
+  downloadWorkbookXml(getLogbookExportFilename(range, state.date || todayISO(), entries), buildCombinedLogbookSheets(entries, range));
 }
 
 function exportNutritionData() {

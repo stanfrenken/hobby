@@ -75,6 +75,8 @@ function dayHasContent(day) {
     (day?.sessionName || '').trim()
     || `${day?.bodyweight ?? ''}` !== ''
     || (Array.isArray(day?.exercises) && day.exercises.length)
+    || (Array.isArray(day?.targetHistory) && day.targetHistory.length)
+    || Object.values(day?.nutrition || {}).some(value => Array.isArray(value) ? value.length > 0 : String(value ?? '').trim() !== '')
   );
 }
 
@@ -97,7 +99,8 @@ function buildEnvelope(payload) {
     days: payload?.days || {},
     routines: payload?.routines || appApi.createEmptyRoutines(),
     customExercises: payload?.customExercises || [],
-    progressEntries: payload?.progressEntries || []
+    progressEntries: payload?.progressEntries || [],
+    foodLibrary: payload?.foodLibrary || []
   };
 }
 
@@ -120,7 +123,8 @@ function normalizeRemoteEnvelope(payload) {
         : appApi.createEmptyRoutines()
     ),
     customExercises: Array.isArray(payload?.customExercises) ? payload.customExercises : [],
-    progressEntries: Array.isArray(payload?.progressEntries) ? payload.progressEntries : []
+    progressEntries: Array.isArray(payload?.progressEntries) ? payload.progressEntries : [],
+    foodLibrary: Array.isArray(payload?.foodLibrary) ? payload.foodLibrary : undefined
   };
 }
 
