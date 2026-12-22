@@ -7307,8 +7307,24 @@ function buildTargetHistoryExportRows(entries) {
   return rows;
 }
 
+function getCombinedExportNutritionEntries(entries, range, all = null) {
+  if (range !== 'day') return entries.filter(({ day }) => hasNutritionContent(day));
+  const previous = parseDate(entries[0]?.date || state.date || todayISO());
+  previous.setDate(previous.getDate() - 1);
+  const date = toIsoDateString(previous);
+  const day = (all || getCurrentAllData())[date];
+  const nutrition = normalizeNutritionData(day?.nutrition || day);
+  const hasFood = nutrition.mealEntries.length > 0
+    || ['calories', 'protein', 'fat', 'carbs'].some(key => hasInputValue(nutrition[key]));
+  return day && hasFood ? [{ date, day }] : [];
+}
+
 function buildCombinedLogbookSheets(entries, range) {
-  const nutritionEntries = entries.filter(({ day }) => hasNutritionContent(day));
+  const nutritionEntries = getCombinedExportNutritionEntries(entries, range);
+  const activityEntries = entries.filter(({ day }) => hasNutritionContent(day));
+  const nutritionRows = buildNutritionRowsForEntries(nutritionEntries);
+  // In a day report activity belongs to the training date, not the food date.
+  const foodRows = range === 'day' ? nutritionRows.map(row => row.filter((_, index) => index < 5 || index > 9)) : nutritionRows;
   const trainingEntries = entries.filter(({ day }) => hasDayExportContent(day));
   const all = Object.fromEntries(entries.map(({ date, day }) => [date, day]));
   const training = buildDashboardWeekSummary(all, entries.map(entry => entry.date));
@@ -7322,15 +7338,21 @@ function buildCombinedLogbookSheets(entries, range) {
     ['Voedingsdagen met macros', macros.length],
     ...['calories', 'protein', 'fat', 'carbs'].map((key, index) => [['Gem. calorieen', 'Gem. eiwitten (g)', 'Gem. vetten (g)', 'Gem. koolhydraten (g)'][index], macros.length ? averages(key) : '']),
     ['Targets', 'Volledige historie vanaf deze update; oudere expliciet gedateerde targets indien beschikbaar.']];
+  if (range === 'day') {
+    const previous = parseDate(entries[0]?.date || state.date || todayISO());
+    previous.setDate(previous.getDate() - 1);
+    summary.push(['Voedingsdatum', toIsoDateString(previous)], ['Activiteit en slaap', entries[0]?.date || state.date]);
+    if (!nutritionEntries.length) summary.push(['Voeding', 'Geen voedingsgegevens beschikbaar voor de vorige dag.']);
+  }
   return [
     { name: 'Samenvatting', rows: summary },
     { name: 'Trainingen', rows: buildLogbookSummaryRowsForEntries(trainingEntries) },
     { name: 'Oefeningen', rows: buildLogbookSetRowsForEntries(entries) },
     { name: 'Targets', rows: buildTargetHistoryExportRows(entries) },
-    { name: 'Voeding', rows: buildNutritionRowsForEntries(nutritionEntries) },
+    { name: 'Voeding', rows: foodRows },
     { name: 'Maaltijden', rows: buildNutritionMealRowsForEntries(nutritionEntries) },
     { name: 'Lichaamsgewicht', rows: [['Datum', 'Gewicht (kg)'], ...entries.filter(({ day }) => hasInputValue(day.bodyweight)).map(({ date, day }) => [date, parseMaybeNumber(day.bodyweight)])] },
-    { name: 'Activiteit en herstel', rows: [['Datum', 'Stappen', 'Bedtijd', 'Wektijd', 'Slaapduur (min)', 'Slaapduur (uur)'], ...nutritionEntries.map(({ date, day }) => {
+    { name: 'Activiteit en herstel', rows: [['Datum', 'Stappen', 'Bedtijd', 'Wektijd', 'Slaapduur (min)', 'Slaapduur (uur)'], ...activityEntries.map(({ date, day }) => {
       const n = normalizeNutritionData(day.nutrition);
       const minutes = computeSleepDurationMinutes(n.bedTime, n.wakeTime);
       return [date, parseMaybeNumber(n.steps), n.bedTime, n.wakeTime, minutes || '', minutes ? minutes / 60 : ''];
@@ -7341,6 +7363,11 @@ function buildCombinedLogbookSheets(entries, range) {
 function exportCurrentDayExcel() {
   const range = exportLogRangeSelect?.value || 'day';
   const entries = getLogbookExportRangeEntries(range);
+  if (range === 'day' && !entries.length) {
+    const date = state.date || todayISO();
+    const all = getCurrentAllData();
+    if (getCombinedExportNutritionEntries([{ date }], range, all).length) entries.push({ date, day: all[date] || createEmptyDay() });
+  }
   if (!entries.length) {
     alert('Geen logboekdata gevonden voor deze periode.');
     return;
