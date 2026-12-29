@@ -336,6 +336,7 @@ async function saveDriveEnvelope(envelope) {
 }
 
 async function bootstrapFromDrive() {
+  await appApi.initializeProgressStorage();
   const file = await findDriveFile();
   const localPayload = appApi.getCloudPayload();
 
@@ -358,16 +359,16 @@ async function bootstrapFromDrive() {
   const remoteModifiedAt = Date.parse(file.modifiedTime || '') || Date.now();
 
   const normalized = normalizeRemoteEnvelope(remoteEnvelope);
+  await appApi.applyCloudPayload(normalized, { clearSessionProtection: true });
   driveState.lastRemoteModifiedAt = remoteModifiedAt;
   driveState.lastRemoteEnvelopeAt = remoteStamp;
   driveState.lastLocalChangeAt = 0;
-  appApi.applyCloudPayload(normalized, { clearSessionProtection: true });
   driveState.bootstrapped = true;
   setStatus('Google Drive JSON is geladen en is nu leidend.');
 }
 
 async function flushPendingWrite() {
-  if (!driveState.signedIn || driveState.writeInFlight) return;
+  if (!driveState.signedIn || !driveState.bootstrapped || driveState.writeInFlight) return;
 
   driveState.writeInFlight = true;
   setStatus('Drive sync bezig...');
@@ -419,10 +420,10 @@ async function refreshFromDrive(reason = 'manual') {
     }
 
     driveState.fileId = file.id;
+    await appApi.applyCloudPayload(normalizeRemoteEnvelope(remoteEnvelope), { clearSessionProtection: true });
     driveState.lastRemoteModifiedAt = remoteModifiedAt;
     driveState.lastRemoteEnvelopeAt = remoteStamp;
     driveState.lastLocalChangeAt = 0;
-    appApi.applyCloudPayload(normalizeRemoteEnvelope(remoteEnvelope), { clearSessionProtection: true });
     setStatus(reason === 'visibility' ? 'Nieuwste Drive-data is ingeladen.' : 'Drive-data bijgewerkt.');
   } catch (error) {
     setStatus(`Drive fout: ${error.message}`);

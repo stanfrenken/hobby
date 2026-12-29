@@ -485,7 +485,7 @@ function normalizeProgressEntries(entries) {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
-function loadProgressEntries() {
+function loadLegacyProgressEntries() {
   const raw = localStorage.getItem(PROGRESS_ENTRIES_KEY);
   if (!raw) return [];
   try {
@@ -495,8 +495,68 @@ function loadProgressEntries() {
   }
 }
 
+let progressEntriesCache = null;
+let progressStorageReady;
+let progressWriteQueue = Promise.resolve();
+
+function openProgressStorage() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('fitnessLog.progress', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('progress');
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error('Sluit andere geopende tabbladen van het fitnesslogboek en probeer opnieuw.'));
+    request.onsuccess = () => resolve(request.result);
+  });
+}
+
+async function accessProgressStorage(entries) {
+  const db = await openProgressStorage();
+  try {
+    return await new Promise((resolve, reject) => {
+      const writing = entries !== undefined;
+      const transaction = db.transaction('progress', writing ? 'readwrite' : 'readonly');
+      const store = transaction.objectStore('progress');
+      const request = writing ? store.put(entries, 'entries') : store.get('entries');
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(transaction.error || request.error || new Error('Foto-opslag afgebroken.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function initializeProgressStorage() {
+  if (!progressStorageReady) {
+    progressStorageReady = (async () => {
+      const stored = await accessProgressStorage();
+      const entries = normalizeProgressEntries(stored ?? loadLegacyProgressEntries());
+      if (stored === undefined && entries.length) {
+        await accessProgressStorage(entries);
+      }
+      // Free the old photo space only after the new copy is committed.
+      if (stored !== undefined || entries.length) localStorage.removeItem(PROGRESS_ENTRIES_KEY);
+      progressEntriesCache = entries;
+    })().catch(error => {
+      progressStorageReady = null;
+      throw error;
+    });
+  }
+  return progressStorageReady;
+}
+
+function loadProgressEntries() {
+  return (progressEntriesCache ?? loadLegacyProgressEntries()).slice();
+}
+
 function saveProgressEntries(entries) {
-  localStorage.setItem(PROGRESS_ENTRIES_KEY, JSON.stringify(normalizeProgressEntries(entries)));
+  const operation = progressWriteQueue.then(async () => {
+    await initializeProgressStorage();
+    const normalized = normalizeProgressEntries(typeof entries === 'function' ? entries(loadProgressEntries()) : entries);
+    await accessProgressStorage(normalized);
+    progressEntriesCache = normalized;
+  });
+  progressWriteQueue = operation.catch(() => {});
+  return operation;
 }
 
 function loadVisionSettings() {
@@ -6302,20 +6362,17 @@ function getProgressDraftEntry() {
   };
 }
 
-function upsertProgressEntry(entry) {
-  const entries = loadProgressEntries().filter(item => item.date !== entry.date);
-  entries.push({
+async function upsertProgressEntry(entry) {
+  await saveProgressEntries(entries => [...entries.filter(item => item.date !== entry.date), {
     ...entry,
     updatedAt: Date.now()
-  });
-  saveProgressEntries(entries);
+  }]);
   emitCloudChange('meta');
   renderProgressTimeline();
 }
 
-function deleteProgressEntry(entryDate) {
-  const entries = loadProgressEntries().filter(entry => entry.date !== entryDate);
-  saveProgressEntries(entries);
+async function deleteProgressEntry(entryDate) {
+  await saveProgressEntries(entries => entries.filter(entry => entry.date !== entryDate));
   emitCloudChange('meta');
   renderProgressTimeline();
   fillProgressDraft(progressDateInput?.value || todayISO());
@@ -6483,7 +6540,7 @@ async function analyzeProgressEntry() {
     updatedAt: Date.now()
   };
 
-  upsertProgressEntry(updated);
+  await upsertProgressEntry(updated);
   fillProgressDraft(updated.date);
   setVisionStatus('AI-samenvatting opgeslagen.');
 }
@@ -6525,13 +6582,18 @@ function renderProgressTimeline() {
   });
 }
 
-function saveProgressEntry() {
+async function saveProgressEntry() {
   const entry = getProgressDraftEntry();
   if (!entry.imageData) {
     alert('Voeg eerst een weekfoto toe voordat je deze week opslaat.');
     return;
   }
-  upsertProgressEntry(entry);
+  try {
+    await upsertProgressEntry(entry);
+  } catch (error) {
+    alert(`Kon de voortgangsfoto niet lokaal opslaan: ${error.message}`);
+    return;
+  }
   fillProgressDraft(entry.date);
   flashButtonLabel(saveProgressEntryBtn, 'Opgeslagen', 1100);
 }
@@ -7601,7 +7663,14 @@ function exportBodyweightData() {
   ]);
 }
 
-function exportData() {
+async function exportData() {
+  try {
+    await initializeProgressStorage();
+    await progressWriteQueue;
+  } catch (error) {
+    alert(`Kon geen volledige back-up maken: ${error.message}`);
+    return;
+  }
   const all = loadAll();
   all[state.date] = cloneState();
   const payload = {
@@ -7637,14 +7706,14 @@ function exportRoutinesFile() {
 
 function importData(file) {
   const reader = new FileReader();
-  reader.onload = () => {
+  reader.onload = async () => {
     try {
       const data = JSON.parse(reader.result);
       const nextDays = data?.days && typeof data.days === 'object' ? data.days : data;
+      if (Array.isArray(data?.progressEntries)) await saveProgressEntries(data.progressEntries);
       saveAll(nextDays);
       if (data?.routines) saveRoutines(data.routines);
       if (Array.isArray(data?.customExercises)) saveCustomExerciseLibrary(data.customExercises);
-      if (Array.isArray(data?.progressEntries)) saveProgressEntries(data.progressEntries);
       if (Array.isArray(data?.foodLibrary)) localStorage.setItem(FOOD_LIBRARY_KEY, JSON.stringify(data.foodLibrary.map(normalizeFoodProduct).filter(Boolean)));
       loadDay(state.date);
       renderExercises();
@@ -7653,8 +7722,8 @@ function importData(file) {
       renderProgressTimeline();
       fillProgressDraft(progressDateInput?.value || state.date || todayISO());
       emitCloudChange('all');
-    } catch {
-      alert('Kon JSON niet lezen.');
+    } catch (error) {
+      alert(`Kon de back-up niet importeren: ${error.message}`);
     }
   };
   reader.readAsText(file);
@@ -8741,7 +8810,11 @@ if (progressTimeline) {
     if (deleteBtn) {
       const targetDate = deleteBtn.dataset.date;
       if (confirm(`Weet je zeker dat je de progressie-entry van ${formatShortDate(targetDate)} wilt verwijderen?`)) {
-        deleteProgressEntry(targetDate);
+        try {
+          await deleteProgressEntry(targetDate);
+        } catch (error) {
+          alert(`Kon de voortgangsfoto niet verwijderen: ${error.message}`);
+        }
       }
     }
   });
@@ -8939,7 +9012,7 @@ function getCloudPayload() {
   };
 }
 
-function applyCloudPayload(payload, options = {}) {
+async function applyCloudPayload(payload, options = {}) {
   const nextDays = payload?.days && typeof payload.days === 'object' ? payload.days : {};
   const nextRoutines = payload?.routines && typeof payload.routines === 'object'
     ? payload.routines
@@ -8950,10 +9023,10 @@ function applyCloudPayload(payload, options = {}) {
 
   window.__fitnessApplyingRemote = true;
   try {
+    await saveProgressEntries(nextProgressEntries);
     saveAll(nextDays);
     saveRoutines(nextRoutines);
     saveCustomExerciseLibrary(nextExercises);
-    saveProgressEntries(nextProgressEntries);
     localStorage.setItem(FOOD_LIBRARY_KEY, JSON.stringify(nextFoodLibrary.map(normalizeFoodProduct).filter(Boolean)));
     if (options.clearSessionProtection !== false) {
       sessionProtectedDates.clear();
@@ -8976,6 +9049,7 @@ window.__fitnessApplyingRemote = false;
 window.fitnessApp = {
   getCloudPayload,
   applyCloudPayload,
+  initializeProgressStorage,
   createEmptyRoutines,
   normalizeRoutineState,
   getCurrentDate: () => state.date,
@@ -9001,6 +9075,10 @@ function init() {
   renderExercises();
   renderRoutinePage();
   renderProgressTimeline();
+  initializeProgressStorage().then(() => {
+    renderProgressTimeline();
+    if (!progressDraftImage) fillProgressDraft(progressDateInput?.value || state.date);
+  }).catch(error => setVisionStatus(`Lokale foto-opslag niet beschikbaar: ${error.message}`));
   refreshProgress();
   maybeAutoPull('init');
   if (!syncState.autoPullIntervalId) {
