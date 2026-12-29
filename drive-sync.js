@@ -3,6 +3,8 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 const DRIVE_FILE_NAME = 'fitness-log.json';
 const DRIVE_REFRESH_INTERVAL_MS = 15000;
 const LOCAL_PROTECT_MS = 5000;
+const GOOGLE_LOGIN_TIMEOUT_MS = 90_000;
+const DRIVE_REQUEST_TIMEOUT_MS = 25_000;
 
 const configInput = document.getElementById('dbConfigJson');
 const saveConfigBtn = document.getElementById('dbSaveConfig');
@@ -15,7 +17,7 @@ const appApi = window.fitnessApp;
 
 const driveState = {
   clientId: '',
-  tokenClient: null,
+  signInInFlight: false,
   accessToken: '',
   tokenExpiresAt: 0,
   fileId: '',
@@ -146,37 +148,47 @@ async function waitForGoogleIdentity() {
   });
 }
 
-function ensureTokenClient() {
-  if (driveState.tokenClient || !driveState.clientId) return;
-  driveState.tokenClient = google.accounts.oauth2.initTokenClient({
-    client_id: driveState.clientId,
-    scope: DRIVE_SCOPE,
-    callback: () => {}
-  });
-}
-
 async function requestAccessToken(interactive) {
-  await waitForGoogleIdentity();
-  ensureTokenClient();
-  if (!driveState.tokenClient) throw new Error('Geen geldige Google OAuth Client ID');
+  if (!window.google?.accounts?.oauth2) await waitForGoogleIdentity();
+  if (!driveState.clientId) throw new Error('Geen geldige Google OAuth Client ID');
 
   return new Promise((resolve, reject) => {
-    driveState.tokenClient.callback = response => {
-      if (response?.error) {
-        reject(new Error(response.error));
-        return;
-      }
-      driveState.accessToken = response.access_token || '';
-      driveState.tokenExpiresAt = Date.now() + ((Number(response.expires_in) || 3600) - 60) * 1000;
-      driveState.signedIn = true;
-      resolve(driveState.accessToken);
+    let settled = false;
+    const finish = (error, response) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) return reject(error);
+      resolve(response);
     };
+    const timer = setTimeout(() => finish(new Error('Geen antwoord ontvangen van Google. Probeer opnieuw.')), GOOGLE_LOGIN_TIMEOUT_MS);
 
     try {
-      driveState.tokenClient.requestAccessToken({ prompt: interactive ? 'consent' : '' });
+      const client = window.google.accounts.oauth2.initTokenClient({
+        client_id: driveState.clientId,
+        scope: DRIVE_SCOPE,
+        callback: response => {
+          if (response?.error) return finish(new Error(response.error));
+          if (!response?.access_token) return finish(new Error('Google gaf geen toegangstoken terug.'));
+          finish(null, response);
+        },
+        error_callback: error => {
+          const messages = {
+            popup_failed_to_open: 'Het Google-venster kon niet openen.',
+            popup_closed: 'Het Google-venster sloot zonder aanmeldantwoord.'
+          };
+          finish(new Error(messages[error?.type] || 'Het Google-venster gaf geen geldig antwoord.'));
+        }
+      });
+      client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
     } catch (error) {
-      reject(error);
+      finish(error);
     }
+  }).then(response => {
+    driveState.accessToken = response.access_token;
+    driveState.tokenExpiresAt = Date.now() + ((Number(response.expires_in) || 3600) - 60) * 1000;
+    driveState.signedIn = true;
+    return driveState.accessToken;
   });
 }
 
@@ -203,34 +215,42 @@ async function ensureAccessToken(options = {}) {
   }
 }
 
-async function authorizedFetch(url, options = {}, authOptions = {}) {
+async function authorizedFetchJson(url, options = {}, authOptions = {}) {
   const attempt = async retryAllowed => {
     const token = await ensureAccessToken(authOptions);
     const headers = new Headers(options.headers || {});
     headers.set('Authorization', `Bearer ${token}`);
-    const response = await fetch(url, { ...options, headers });
-    if ((response.status === 401 || response.status === 403) && retryAllowed) {
-      driveState.accessToken = '';
-      driveState.tokenExpiresAt = 0;
-      return attempt(false);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DRIVE_REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, { ...options, headers, signal: controller.signal });
+      if ((response.status === 401 || response.status === 403) && retryAllowed) {
+        driveState.accessToken = '';
+        driveState.tokenExpiresAt = 0;
+        return attempt(false);
+      }
+      if (!response.ok) throw new Error(`Drive API ${response.status}`);
+      return await response.json();
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error('Google Drive antwoordde niet op tijd. Probeer opnieuw.');
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
-    if (!response.ok) {
-      throw new Error(`Drive API ${response.status}`);
-    }
-    return response;
   };
 
   return attempt(true);
 }
 
 async function fetchDriveUserLabel() {
+  const token = driveState.accessToken;
   try {
-    const response = await authorizedFetch(
+    const data = await authorizedFetchJson(
       'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)',
       {},
       { interactive: false }
     );
-    const data = await response.json();
+    if (!driveState.signedIn || driveState.accessToken !== token) return;
     const email = data?.user?.emailAddress;
     const displayName = data?.user?.displayName;
     if (email || displayName) {
@@ -240,14 +260,13 @@ async function fetchDriveUserLabel() {
   } catch {
     // Ignore user info errors.
   }
-  setUserMessage('Google Drive verbonden.');
+  if (driveState.signedIn && driveState.accessToken === token) setUserMessage('Google Drive verbonden.');
 }
 
 async function findDriveFile() {
   const query = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and 'appDataFolder' in parents and trashed=false`);
   const url = `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${query}&fields=files(id,name,modifiedTime)&pageSize=1`;
-  const response = await authorizedFetch(url, {}, { interactive: false });
-  const data = await response.json();
+  const data = await authorizedFetchJson(url, {}, { interactive: false });
   return data?.files?.[0] || null;
 }
 
@@ -270,7 +289,7 @@ async function createDriveFile(envelope) {
     `--${boundary}--`
   ].join('\r\n');
 
-  const response = await authorizedFetch(
+  const data = await authorizedFetchJson(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime',
     {
       method: 'POST',
@@ -281,7 +300,6 @@ async function createDriveFile(envelope) {
     },
     { interactive: false }
   );
-  const data = await response.json();
   driveState.fileId = data.id || '';
   driveState.lastRemoteModifiedAt = Date.parse(data.modifiedTime || '') || Date.now();
   driveState.lastRemoteEnvelopeAt = Number(envelope.updatedAt) || Date.now();
@@ -289,12 +307,11 @@ async function createDriveFile(envelope) {
 }
 
 async function loadDriveEnvelope(fileId) {
-  const response = await authorizedFetch(
+  return authorizedFetchJson(
     `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`,
     {},
     { interactive: false }
   );
-  return response.json();
 }
 
 async function saveDriveEnvelope(envelope) {
@@ -303,7 +320,7 @@ async function saveDriveEnvelope(envelope) {
     return;
   }
 
-  const response = await authorizedFetch(
+  const data = await authorizedFetchJson(
     `https://www.googleapis.com/upload/drive/v3/files/${driveState.fileId}?uploadType=media&fields=id,modifiedTime`,
     {
       method: 'PATCH',
@@ -314,7 +331,6 @@ async function saveDriveEnvelope(envelope) {
     },
     { interactive: false }
   );
-  const data = await response.json();
   driveState.lastRemoteModifiedAt = Date.parse(data.modifiedTime || '') || Date.now();
   driveState.lastRemoteEnvelopeAt = Number(envelope.updatedAt) || Date.now();
 }
@@ -453,12 +469,12 @@ async function handleSaveConfig() {
 
   saveStoredConfig(config);
   driveState.clientId = config.clientId;
-  driveState.tokenClient = null;
   fillConfigInput(config);
   setStatus('Drive-koppeling opgeslagen. Log nu in met Google.');
 }
 
 async function handleSignIn() {
+  if (driveState.signInInFlight) return;
   const stored = loadStoredConfig();
   if (!stored) {
     setStatus('Plak eerst je Google OAuth Client ID.');
@@ -467,14 +483,25 @@ async function handleSignIn() {
 
   driveState.clientId = stored.clientId;
 
+  driveState.signInInFlight = true;
+  const buttons = [signInBtn, signOutBtn, saveConfigBtn].filter(Boolean);
+  const disabledStates = buttons.map(button => button.disabled);
+  buttons.forEach(button => { button.disabled = true; });
+  let phase = 'Google-login';
   try {
-    setStatus('Google login openen...');
+    setStatus('Wachten op antwoord van Google...');
     await ensureAccessToken({ interactive: true });
-    await fetchDriveUserLabel();
+    phase = 'Google Drive laden';
+    setStatus('Google Drive laden...');
     await bootstrapFromDrive();
     startRefreshLoop();
-  } catch {
-    // Status wordt al gezet in ensureAccessToken/bootstrap.
+    setUserMessage('Google Drive verbonden.');
+    void fetchDriveUserLabel();
+  } catch (error) {
+    setStatus(`${phase} mislukt: ${error.message}`);
+  } finally {
+    driveState.signInInFlight = false;
+    buttons.forEach((button, index) => { button.disabled = disabledStates[index]; });
   }
 }
 
