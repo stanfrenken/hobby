@@ -7426,10 +7426,13 @@ function buildCombinedLogbookSheets(entries, range, previousEntry = null) {
   const daily = range === 'day';
   const previous = daily ? previousEntry || getPreviousLogbookExportEntry(entries[0]?.date || state.date || todayISO()) : null;
   const activityEntries = entries.filter(({ day }) => hasNutritionContent(day));
-  const nutritionEntries = daily ? (hasDayExportFood(previous.day) ? [previous] : []) : activityEntries;
   const previousSteps = daily ? normalizeNutritionData(previous.day?.nutrition || previous.day).steps : '';
+  const nutritionEntries = daily ? (hasDayExportFood(previous.day) ? [previous] : []) : activityEntries;
   const nutritionRows = buildNutritionRowsForEntries(nutritionEntries);
-  const foodRows = daily ? nutritionRows.map(row => row.filter((_, index) => index < 5 || index > 9)) : nutritionRows;
+  const foodRows = daily ? nutritionRows.map(row => row.filter((_, index) => index < 6 || index > 9)) : nutritionRows;
+  if (daily && !nutritionEntries.length && hasInputValue(previousSteps)) {
+    foodRows.push(foodRows[0].map((column, index) => index === 0 ? previous.date : column === 'Stappen' ? parseMaybeNumber(previousSteps) : ''));
+  }
   const trainingEntries = entries.filter(({ day }) => hasDayExportContent(day));
   const all = Object.fromEntries(entries.map(({ date, day }) => [date, day]));
   const training = buildDashboardWeekSummary(all, entries.map(entry => entry.date));
@@ -7445,6 +7448,7 @@ function buildCombinedLogbookSheets(entries, range, previousEntry = null) {
     ['Targets', 'Volledige historie vanaf deze update; oudere expliciet gedateerde targets indien beschikbaar.']];
   if (daily) {
     summary.push(['Voedingsdatum', previous.date], ['Stappendatum', previous.date], ['Slaapdatum', entries[0]?.date || state.date]);
+    summary.push(['Stappen vorige dag', hasInputValue(previousSteps) ? parseMaybeNumber(previousSteps) : 'Niet ingevuld']);
     if (!nutritionEntries.length) summary.push(['Voeding', 'Geen voedingsgegevens beschikbaar voor de vorige dag.']);
   }
   return [
